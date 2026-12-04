@@ -9,6 +9,7 @@ report: "workflow.rst"
 
 rawdir = join(config["datadir"], "rawdata")  # raw BIDS data (read-only, never modified)
 outdir = join(config["datadir"], "derivatives", "BSS")  # derivatives
+overlay_dir = join(outdir, "bids_overlay")  # derived BIDS view of rawdata (rawdata is never modified)
 
 environmentdir = join(config["rootdir"], "envs")
 resourcedir = join(config["rootdir"], "resources")
@@ -54,11 +55,10 @@ subids = sorted(
 )
 
 
-def fmap_files(wildcards, ext):
-    """All spin-echo EPI fieldmaps (every AP/PA run) for this subject/session."""
-    pattern = join(rawdir, f"sub-{wildcards.subid}", SES, "fmap",
-                   f"sub-{wildcards.subid}_{SES}_acq-func_dir-*_run-*_epi.{ext}")
-    return sorted(glob(pattern))
+def overlay_sources(wildcards):
+    """Every raw file the overlay for this subject is built from."""
+    base = join(rawdir, f"sub-{wildcards.subid}", SES)
+    return sorted(f for dt in ("anat", "func", "fmap") for f in glob(join(base, dt, "*")))
 
 
 rule all:
@@ -70,51 +70,22 @@ rule all:
         expand(XCPD_OUTPUTS, subid=subids)
 
 
-# Verify (read-only) that the fieldmaps can be associated with the BOLD runs
-# through BIDS metadata (IntendedFor, or B0FieldIdentifier/B0FieldSource).
-# The raw dataset is never modified; if this check fails, a derived BIDS
-# overlay with corrected metadata should be created instead.
-rule check_fmap_metadata:
+# Build a derived BIDS view of the raw data (rawdata is only read): files are
+# symlinked, and the BOLD/fieldmap JSONs are rewritten with B0FieldSource /
+# B0FieldIdentifier so that BOLD run k (AP and PA) is matched to fieldmap run k.
+# See workflow/scripts/build_bids_overlay.py.
+rule build_bids_overlay:
     input:
-        fmap_json=lambda wc: fmap_files(wc, "json"),
-        bold_json=[bold_raw(s, "json") for s in BOLD_STEMS],
+        overlay_sources
+    params:
+        raw_dir=rawdir,
+        overlay_dir=overlay_dir,
+        ses=SES,
+        bold_stems=BOLD_STEMS,
     output:
-        os.path.join(outdir, "checks", "sub-{subid}_fmap_metadata.ok")
-    run:
-        fmap_meta = {f: json.load(open(f)) for f in input.fmap_json}
-        if not fmap_meta:
-            raise ValueError(f"No fieldmap JSONs found for sub-{wildcards.subid}")
-
-        problems = []
-        for bj in input.bold_json:
-            bname = os.path.basename(bj).replace(".json", ".nii.gz")
-            bmeta = json.load(open(bj))
-            sources = bmeta.get("B0FieldSource", [])
-            sources = [sources] if isinstance(sources, str) else sources
-
-            matched = []
-            for fj, fm in fmap_meta.items():
-                intended = fm.get("IntendedFor", [])
-                intended = [intended] if isinstance(intended, str) else intended
-                if any(i.endswith(bname) for i in intended):
-                    matched.append(os.path.basename(fj))
-                ids = fm.get("B0FieldIdentifier", [])
-                ids = [ids] if isinstance(ids, str) else ids
-                if sources and set(ids) & set(sources):
-                    matched.append(os.path.basename(fj))
-
-            if not matched:
-                problems.append(f"{bname}: no fieldmap associated via metadata")
-
-        if problems:
-            raise ValueError(
-                f"Fieldmap association problems for sub-{wildcards.subid}:\n  "
-                + "\n  ".join(problems)
-            )
-
-        os.makedirs(os.path.dirname(output[0]), exist_ok=True)
-        with open(output[0], "w") as fh:
-            fh.write("fieldmap metadata OK\n")
+        join(outdir, "checks", "sub-{subid}_bids_overlay.ok")
+    script:
+        join(workflowdir, "scripts", "build_bids_overlay.py")
 
 
 # Apply fMRIPrep preprocessing pipeline to the data
@@ -123,13 +94,9 @@ rule fmriprep:
     input:
         t1w=join(rawdir, "sub-{subid}", SES, "anat", f"sub-{{subid}}_{SES}_T1w.nii.gz"),
         t2w=join(rawdir, "sub-{subid}", SES, "anat", f"sub-{{subid}}_{SES}_T2w.nii.gz"),  # comment out if no T2w
-        bold=[bold_raw(s) for s in BOLD_STEMS],
-        bold_json=[bold_raw(s, "json") for s in BOLD_STEMS],
-        fmap=lambda wc: fmap_files(wc, "nii.gz"),
-        fmap_json=lambda wc: fmap_files(wc, "json"),
-        fmap_check=os.path.join(outdir, "checks", "sub-{subid}_fmap_metadata.ok"),
+        overlay=join(outdir, "checks", "sub-{subid}_bids_overlay.ok"),
     params:
-        bids_dir=rawdir,
+        bids_dir=overlay_dir,  # overlay, not rawdata
         out_dir=outdir,
         fs_license_dir=resourcedir,
         work_dir=join(workflowdir, "fmriprep_work_dir", "sub-{subid}"),
