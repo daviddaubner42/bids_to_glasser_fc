@@ -5,11 +5,13 @@ fieldmaps. The original dataset is only read, never modified.
 
   * Every file of sub-X/ses-N/{anat,func,fmap} (and dataset-level files) is
     symlinked into the overlay, except the JSON sidecars listed below.
-  * Fieldmaps are matched to BOLD by run number: BOLD run k (AP and PA) uses
-    the fieldmap run k pair (dir-AP + dir-PA). Both fieldmap JSONs get
-    B0FieldIdentifier and the BOLD JSONs get B0FieldSource (same value).
-    These JSONs are written as real files (IntendedFor removed); all other
-    fieldmap runs are left untagged and are ignored by fMRIPrep.
+  * Fieldmaps are matched to BOLD by run label: BOLD run k uses the fieldmap
+    run k pair (dir-AP + dir-PA) when a distinct run-k set exists. If run k
+    is missing, incomplete, or byte-identical to the first set, the first set
+    is reused for that BOLD run. Both fieldmap JSONs get B0FieldIdentifier and
+    the BOLD JSONs get B0FieldSource (same value). These JSONs are written as
+    real files (IntendedFor removed); all other fieldmap runs are left
+    untagged and are ignored by fMRIPrep.
 """
 import json
 import os
@@ -43,17 +45,54 @@ def write_tagged_json(src, dst, tags):
         fh.write("\n")
 
 
+def sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def main(raw_dir, overlay_dir, subid, ses, bold_stems, ok_path):
     sub = f"sub-{subid}"
     raw_sub = join(raw_dir, sub)
     raw_ses = join(raw_sub, ses)
 
-    # ---- match fieldmaps to BOLD by run number ----------------------------
+    # ---- choose a fieldmap set for each BOLD run --------------------------
+    # Discover complete AP+PA fieldmap sets, keyed by run label.
+    fmap = {}  # run -> {"AP": json, "PA": json}
+    for j in sorted(glob(join(raw_ses, "fmap", f"{sub}_{ses}_*_epi.json"))):
+        mdir = re.search(r"dir-(AP|PA)", os.path.basename(j))
+        mrun = re.search(r"run-([A-Za-z0-9]+)", os.path.basename(j))
+        if mdir and mrun:
+            fmap.setdefault(mrun.group(1), {})[mdir.group(1)] = j
+
+    complete = {r: d for r, d in fmap.items() if set(d) == {"AP", "PA"}}
+    if not complete:
+        raise ValueError(f"{sub}: no complete AP+PA fieldmap set found")
+
+    # Collapse duplicate sets: a later run whose images are byte-identical to
+    # the first distinct set is treated as "the same" and ignored.
+    runs = sorted(complete)
+    distinct = [runs[0]]
+    for r in runs[1:]:
+        same = all(
+            sha256(complete[r][d].replace(".json", ".nii.gz"))
+            == sha256(complete[distinct[0]][d].replace(".json", ".nii.gz"))
+            for d in ("AP", "PA")
+        )
+        if not same:
+            distinct.append(r)
+
+    primary = distinct[0]  # used for any BOLD run lacking its own distinct set
+
     tags = {}  # raw JSON path -> metadata to add
     problems = []
     for stem in bold_stems:
         run = re.search(r"run-([A-Za-z0-9]+)", stem).group(1)
-        b0id = f"pepolar_{ses.replace('-', '')}_run{run}"
+        fmap_run = run if run in distinct else primary
+        b0id = f"pepolar_{ses.replace('-', '')}_run{fmap_run}"
 
         bold_json = join(raw_ses, "func", f"{sub}_{ses}_{stem}_bold.json")
         if not os.path.exists(bold_json):
@@ -62,11 +101,7 @@ def main(raw_dir, overlay_dir, subid, ses, bold_stems, ok_path):
         tags[bold_json] = {"B0FieldSource": b0id}
 
         for d in ("AP", "PA"):
-            hits = glob(join(raw_ses, "fmap", f"{sub}_{ses}_*dir-{d}_run-{run}_epi.json"))
-            if len(hits) != 1:
-                problems.append(f"{stem}: expected 1 fieldmap JSON for dir-{d} run-{run}, found {len(hits)}")
-                continue
-            tags[hits[0]] = {"B0FieldIdentifier": b0id}
+            tags[complete[fmap_run][d]] = {"B0FieldIdentifier": b0id}
 
     if problems:
         raise ValueError(f"{sub}: cannot build overlay:\n  " + "\n  ".join(problems))

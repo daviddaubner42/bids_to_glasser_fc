@@ -72,8 +72,9 @@ rule all:
 
 # Build a derived BIDS view of the raw data (rawdata is only read): files are
 # symlinked, and the BOLD/fieldmap JSONs are rewritten with B0FieldSource /
-# B0FieldIdentifier so that BOLD run k (AP and PA) is matched to fieldmap run k.
-# See workflow/scripts/build_bids_overlay.py.
+# B0FieldIdentifier so that BOLD run k is matched to fieldmap run k when a
+# distinct run-k set exists; otherwise the first set is reused (e.g. when only
+# one fieldmap set is available). See workflow/scripts/build_bids_overlay.py.
 rule build_bids_overlay:
     input:
         overlay_sources
